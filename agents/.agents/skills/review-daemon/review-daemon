@@ -882,7 +882,23 @@ cmd_refresh() {
         refresh_close "$otab" "$st" "a newer session for this pull request replaced it" || true
       done <"$d/tabs"
     fi
-    st=$(tab_state "$tab" "$pane") || continue
+    if ! st=$(tab_state "$tab" "$pane"); then
+      status=$(field "$d" status)
+      case $status in
+        reviewing | ready | failed) ;;
+        *) continue ;;
+      esac
+      stale_reason "$d" gone
+      if [[ -n $reason ]]; then
+        found=true
+        put "$d" status skipped
+        printf 'settled %s: %s, and its tab was already closed\n' "$url" "$reason"
+      elif [[ $status == ready ]]; then
+        found=true
+        printf 'no tab %s: the review is waiting for your decision, but its tab was closed. Restarting the watcher reopens it\n' "$url"
+      fi
+      continue
+    fi
     stale_reason "$d" "$st"
     if [[ -n $reason ]]; then
       found=true

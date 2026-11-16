@@ -110,6 +110,8 @@ When the user says refresh, or runs `/review-daemon refresh`, check for stale re
 
 It looks at every review tab the daemon opened and closes the stale ones, printing `closed <tab> <url>: <reason>`. A tab is stale when its review was posted or skipped, its pull request is benched, closed, or merged, the user approved it, the user's review is no longer requested, its review failed and claude is no longer running in it, or a newer session for the same pull request replaced it. A waiting or running review whose tab it closes is marked skipped.
 
+A review whose tab was already closed, for example by the user, gets the same checks. When one of them applies, refresh marks the review skipped and prints `settled <url>: <reason>`. When a review is still waiting for the user's decision and has no tab, it prints `no tab <url>`. Restart reopens that session.
+
 It never closes a tab where claude is working. It prints those as `kept` with the reason it would have closed them. It prints `outdated` for a review waiting on the user's decision when the pull request has new commits since the reviewed head, and leaves that tab open. It prints `no stale review tabs` when there is nothing to report.
 
 Report each line with the tab and the reason in plain words, and the pull request's bare URL on its own line, then give the summary of the tabs.
