@@ -27,7 +27,7 @@ Agents use the same launcher through the `herdr-delegate` skill to hand a task t
 
 The `new-workspace` skill lets an agent open a workspace the way the popup does, with no task attached. `new-workspace.zsh --open <dir> [<name>]` skips the prompts, focuses the new workspace, and also refuses to reset a `trunk` with uncommitted changes.
 
-The `review-daemon` skill watches GitHub for pull requests that request my review or are assigned to me, from a `review daemon` tab in the current workspace, so closing the workspace stops it. Each new one gets its own tab in the watching session's workspace, named after the project, such as `atsign claude` or `align claude`, where Claude runs `/code-review` and then asks in that tab whether to post the review. The watching session only orchestrates and summarises what each review tab is doing. Its state lives in `~/.local/state/review-daemon/`.
+The `review-daemon` skill watches GitHub for pull requests that request my review or are assigned to me, from a `review daemon` tab in the current workspace, so closing the workspace stops it. Each new one gets its own tab in the watching session's workspace, named after the project, such as `atsign claude` or `align claude`, where Claude runs `/code-review` and then asks in that tab whether to post the review. It skips pull requests I have already approved. When the watcher starts again, it reopens the Claude session of every review still waiting on me whose session closed. The watching session only orchestrates and summarises what each review tab is doing, and `/review-daemon refresh` closes review tabs that have gone stale. Its state lives in `~/.local/state/review-daemon/`.
 
 Relevant files:
 
