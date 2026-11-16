@@ -19,6 +19,8 @@ max_active=3
 me=
 events=
 watch_mode=false
+reopen=false
+approved=
 held=
 failures=0
 dispatch_error=
@@ -42,6 +44,7 @@ usage: $name start [--interval SECONDS] [--cwd DIR] [--workspace ID] [--teams] [
        $name watch [--interval SECONDS] [--cwd DIR] [--workspace ID] [--teams] [--max-active N]
        $name dispatch <pr url> [--cwd DIR] [--workspace ID]
        $name list
+       $name refresh
        $name post <pr url> [--as-review]
        $name skip <pr url>
        $name bench <pr url>...
@@ -160,6 +163,19 @@ prune() {
   mv "$keep" "$seen"
 }
 
+approved_by_me() {
+  local st
+  st=$(gh api --hostname "$host" "repos/$owner/$repo/pulls/$number/reviews?per_page=100" --paginate --jq ".[] | select(.user.login == \"$me\" and (.state == \"APPROVED\" or .state == \"CHANGES_REQUESTED\" or .state == \"DISMISSED\")) | .state" 2>/dev/null | tail -n 1) || return 1
+  [[ $st == APPROVED ]]
+}
+
+note_approved() {
+  if ! grep -qxF "$url" <<<"$approved"; then
+    approved+="$url"$'\n'
+    log "not reviewing $url, $me already approved it"
+  fi
+}
+
 active_count() {
   local d n=0
   for d in "$prs"/*/*/*/*; do
@@ -170,18 +186,10 @@ active_count() {
   printf '%s\n' "$n"
 }
 
-write_prompt() {
+ask_text() {
   local head=$1
-  cat >"$dir/prompt.md" <<EOF
-/code-review $url
-
-The review daemon started this session to review $url, at head commit $head. Do not comment, submit a review, push, rerun CI, or change any other GitHub state, except to post the review below once the user says to.
-
-When the review is complete, save it as the comment to post. Write GitHub-flavored Markdown addressed to the pull request author: the findings ordered by severity, each under a heading of exactly the form \`### P<n>: <title>\` with n from 0 to 3, each pointing at the changed line with a link of the form https://$host/$owner/$repo/blob/$head/<path>#L<line>, then a short note on what was reviewed, the check status, and any limitations. If there are no actionable findings, say so plainly. Write only the comment body, with no preamble to the user.
-
-Write it to $dir/review.md.tmp first, then rename that file to $dir/review.md. The daemon treats review.md appearing as the review being finished, so create it only once the comment is final.
-
-Then show the review in full and ask the user with AskUserQuestion whether to post it. Run \`gh pr view $url --json state,headRefOid\` first, and say in the question if the pull request was closed or has new commits since $head. Name the repository, number, and title in the question, and put the review text in the preview of both posting options:
+  cat <<EOF
+Start the message that shows the review with the pull request's URL, $url, alone on its first line as a bare URL, so the user can open the pull request before reading the review. Then show the review in full and ask the user with AskUserQuestion whether to post it. Run \`gh pr view $url --json state,headRefOid\` first, and say in the question if the pull request was closed or has new commits since $head. Name the repository, number, and title in the question, and put the review text in the preview of both posting options:
 
 - Post as comment: run \`$script post $url\`, which posts it with gh pr comment.
 - Post as review: run \`$script post $url --as-review\`, which submits it as a comment review and clears the review request.
@@ -192,8 +200,71 @@ If the user answers with changes instead, edit $dir/review.md, show it again, an
 EOF
 }
 
+write_prompt() {
+  local head=$1
+  {
+    cat <<EOF
+/code-review $url
+
+The review daemon started this session to review $url, at head commit $head. Do not comment, submit a review, push, rerun CI, or change any other GitHub state, except to post the review below once the user says to.
+
+When the review is complete, save it as the comment to post. Write GitHub-flavored Markdown addressed to the pull request author: the findings ordered by severity, each under a heading of exactly the form \`### P<n>: <title>\` with n from 0 to 3, each pointing at the changed line with a link of the form https://$host/$owner/$repo/blob/$head/<path>#L<line>, then a short note on what was reviewed, the check status, and any limitations. If there are no actionable findings, say so plainly. Write only the comment body, with no preamble to the user.
+
+Write it to $dir/review.md.tmp first, then rename that file to $dir/review.md. The daemon treats review.md appearing as the review being finished, so create it only once the comment is final.
+
+Then ask the user what to do with it.
+
+EOF
+    ask_text "$head"
+  } >"$dir/prompt.md"
+}
+
+write_reopen_prompt() {
+  local head=$1 resumed=$2
+  {
+    if $resumed && [[ -s $dir/review.md ]]; then
+      printf 'The review daemon reopened this session after it closed. Your review of %s is saved in %s. Do not review the pull request again. Ask the user again what to do with it.\n\n' "$url" "$dir/review.md"
+      ask_text "$head"
+    elif $resumed; then
+      printf 'The review daemon reopened this session after it closed before the review was finished. Continue reviewing %s where you left off, and finish as the first message of this session says: write the review to %s.tmp, rename it to %s, then ask the user what to do with it.\n' "$url" "$dir/review.md" "$dir/review.md"
+    else
+      printf 'The review daemon reopened %s after the session that reviewed it closed. The review, at head commit %s, is saved in %s. Read it, and do not review the pull request again. Do not comment, submit a review, push, rerun CI, or change any other GitHub state, except to post this review once the user says to.\n\n' "$url" "$head" "$dir/review.md"
+      ask_text "$head"
+    fi
+  } >"$dir/reopen.md"
+}
+
+new_session_id() {
+  uuidgen | tr '[:upper:]' '[:lower:]'
+}
+
+has_transcript() {
+  [[ -n $1 && -n $(find "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects" -maxdepth 2 -name "$1.jsonl" -print -quit 2>/dev/null) ]]
+}
+
+open_session() {
+  local dir_cwd=$1 command=$2 tab_json label
+  label="$(project) claude"
+  if ! tab_json=$(herdr tab create --workspace "$workspace" --cwd "$dir_cwd" --label "$label" --no-focus 2>"$err"); then
+    dispatch_error="herdr could not create a tab in workspace $workspace: $(errtext)"
+    return 1
+  fi
+  tab=$(jq -r '.result.tab.tab_id' <<<"$tab_json")
+  pane=$(jq -r '.result.root_pane.pane_id' <<<"$tab_json")
+  if ! herdr pane run "$pane" "$command" >/dev/null 2>"$err"; then
+    dispatch_error="herdr could not start claude in pane $pane: $(errtext)"
+    return 1
+  fi
+  put "$dir" tab "$tab"
+  put "$dir" pane "$pane"
+  printf '%s %s\n' "$tab" "$pane" >>"$dir/tabs"
+  rm -f "$dir/workspace" "$dir/started" "$dir/idle_since" "$dir/attention"
+  put "$dir" dispatched "$(date +%s)"
+  log "${3:-reviewing} $url in tab \"$label\" ($tab), pane $pane"
+}
+
 dispatch_one() {
-  local status meta head title tab_json tab pane label
+  local status meta head title session tab pane
   parse_url "$1"
   status=$(field "$dir" status)
   if [[ $status == reviewing || $status == ready ]]; then
@@ -204,7 +275,7 @@ dispatch_one() {
   if [[ -f $dir/review.md ]]; then
     mv "$dir/review.md" "$dir/review.$(field "$dir" dispatched).md"
   fi
-  rm -f "$dir/review.md.tmp" "$dir/started" "$dir/idle_since" "$dir/attention"
+  rm -f "$dir/review.md.tmp" "$dir/reopen.md"
 
   if ! meta=$(gh pr view "$url" --json headRefOid,title --jq '"\(.headRefOid) \(.title)"' 2>"$err"); then
     dispatch_error="could not read the pull request: $(errtext)"
@@ -212,28 +283,81 @@ dispatch_one() {
   fi
   read -r head title <<<"$meta"
   write_prompt "$head"
+  session=$(new_session_id)
 
-  label="$(project) claude"
-  if ! tab_json=$(herdr tab create --workspace "$workspace" --cwd "$cwd" --label "$label" --no-focus 2>"$err"); then
-    dispatch_error="herdr could not create a tab in workspace $workspace: $(errtext)"
-    return 1
-  fi
-  tab=$(jq -r '.result.tab.tab_id' <<<"$tab_json")
-  pane=$(jq -r '.result.root_pane.pane_id' <<<"$tab_json")
-  if ! herdr pane run "$pane" "claude \"\$(<'$dir/prompt.md')\"" >/dev/null 2>"$err"; then
-    dispatch_error="herdr could not start claude in pane $pane: $(errtext)"
-    return 1
-  fi
-
+  open_session "$cwd" "claude --session-id $session \"\$(<'$dir/prompt.md')\"" || return 1
   put "$dir" url "$url"
   put "$dir" title "$title"
   put "$dir" head "$head"
-  put "$dir" tab "$tab"
-  put "$dir" pane "$pane"
-  rm -f "$dir/workspace"
-  put "$dir" dispatched "$(date +%s)"
+  put "$dir" session "$session"
+  put "$dir" cwd "$cwd"
   put "$dir" status reviewing
-  log "reviewing $url in tab \"$label\" ($tab), pane $pane"
+}
+
+session_alive() {
+  local pane info
+  pane=$(field "$1" pane)
+  [[ -n $pane ]] || return 1
+  info=$(herdr pane get "$pane" 2>/dev/null) || return 1
+  [[ $(jq -r '.result.pane.tab_id // ""' <<<"$info") == "$(field "$1" tab)" ]] || return 1
+  [[ -n $(jq -r '.result.pane.agent // ""' <<<"$info") ]]
+}
+
+reopen_one() {
+  local status head session dir_cwd tab pane
+  parse_url "$1"
+  status=$(field "$dir" status)
+  head=$(field "$dir" head)
+  session=$(field "$dir" session)
+  dir_cwd=$(field "$dir" cwd)
+  [[ -n $dir_cwd && -d $dir_cwd ]] || dir_cwd=$cwd
+  if has_transcript "$session"; then
+    write_reopen_prompt "$head" true
+    open_session "$dir_cwd" "claude --resume $session \"\$(<'$dir/reopen.md')\"" "reopened the session of" || return 1
+  elif [[ -s $dir/review.md && -n $head ]]; then
+    session=$(new_session_id)
+    write_reopen_prompt "$head" false
+    open_session "$dir_cwd" "claude --session-id $session \"\$(<'$dir/reopen.md')\"" "reopened" || return 1
+    put "$dir" session "$session"
+    put "$dir" cwd "$dir_cwd"
+  else
+    rm -f "$dir/status"
+    dispatch_one "$url" || return 1
+    return 0
+  fi
+  if [[ -s $dir/review.md ]]; then
+    put "$dir" status ready
+  else
+    put "$dir" status reviewing
+  fi
+}
+
+reopen_sessions() {
+  local queue=$1 d status u
+  for d in "$prs"/*/*/*/*; do
+    [[ -f $d/status ]] || continue
+    status=$(<"$d/status")
+    case $status in
+      reviewing | ready | failed) ;;
+      *) continue ;;
+    esac
+    u=$(field "$d" url)
+    [[ -n $u ]] || continue
+    if is_benched "$u" || ! grep -qxF "$u" <<<"$queue" || session_alive "$d"; then
+      continue
+    fi
+    parse_url "$u"
+    if approved_by_me; then
+      note_approved
+      continue
+    fi
+    if reopen_one "$u"; then
+      emit "REOPENED $u $(field "$dir" tab)"
+    else
+      put "$dir" status failed
+      emit "FAILED $u $dispatch_error"
+    fi
+  done
 }
 
 poll_queue() {
@@ -252,6 +376,10 @@ poll_queue() {
     log "review queue readable again"
   fi
   failures=0
+  if $reopen; then
+    reopen=false
+    reopen_sessions "$queue"
+  fi
 
   while read -r line; do
     [[ -n $line ]] || continue
@@ -260,6 +388,10 @@ poll_queue() {
       continue
     fi
     if [[ -d $dir ]] && grep -qxF "$url" "$seen"; then
+      continue
+    fi
+    if approved_by_me; then
+      note_approved
       continue
     fi
     active=$(active_count)
@@ -296,6 +428,7 @@ check_reviews() {
     fi
     if [[ -s $d/review.md ]]; then
       put "$d" status ready
+      rm -f "$d/attention"
       emit "READY $u $d/review.md"
       continue
     fi
@@ -340,6 +473,7 @@ check_reviews() {
 
     if [[ -s $d/review.md ]]; then
       put "$d" status ready
+      rm -f "$d/attention"
       emit "READY $u $d/review.md"
     elif [[ -z $reason ]]; then
       rm -f "$d/attention"
@@ -396,6 +530,7 @@ cmd_watch() {
   touch "$seen" "$events_file"
   take_lock
   watch_mode=true
+  reopen=true
   whoami_gh
   log "watching review requests for $me every ${interval}s, at most $max_active reviews at once, opening review tabs in workspace $workspace at $cwd"
 
@@ -462,7 +597,7 @@ cmd_start() {
     put "$state" watch.tab "$tab"
     put "$state" watch.pane "$pane"
   fi
-  herdr pane run "$pane" "$(printf '%q' "$script") watch --workspace $(printf '%q' "$workspace") --cwd $(printf '%q' "$cwd")$opts" >/dev/null 2>"$err" || die "herdr could not start the watcher in pane $pane: $(errtext)"
+  herdr pane run "$pane" "REVIEW_DAEMON_STATE=$(printf '%q' "$state") $(printf '%q' "$script") watch --workspace $(printf '%q' "$workspace") --cwd $(printf '%q' "$cwd")$opts" >/dev/null 2>"$err" || die "herdr could not start the watcher in pane $pane: $(errtext)"
 
   while ((i < 40)); do
     if pid=$(watcher_pid); then
@@ -562,7 +697,7 @@ live() {
 }
 
 cmd_list() {
-  local d status line findings pid found=false
+  local d status line findings pid label found=false
   if pid=$(watcher_pid); then
     printf 'watcher: running as pid %s in tab "%s" (%s)\n' "$pid" "$watch_label" "$(field "$state" watch.tab)"
   else
@@ -580,7 +715,8 @@ cmd_list() {
     if [[ $status == reviewing || $status == ready ]]; then
       live "$d"
     else
-      printf '  tab: %s\n' "$(field "$d" tab)"
+      label=$(herdr tab get "$(field "$d" tab)" 2>/dev/null | jq -r '.result.tab.label // ""') || label=
+      printf '  tab: %s (%s)\n' "${label:-closed}" "$(field "$d" tab)"
     fi
     printf '  head: %s\n' "$(field "$d" head)"
     if [[ -s $d/review.md ]]; then
@@ -592,7 +728,7 @@ cmd_list() {
         printf '  findings: none\n'
       fi
     fi
-    if [[ -s $d/attention ]]; then
+    if [[ $status == reviewing && -s $d/attention ]]; then
       printf '  attention: %s\n' "$(<"$d/attention")"
     fi
   done
@@ -671,6 +807,101 @@ close_tab() {
   fi
 }
 
+tab_state() {
+  local info
+  [[ -n $1 && -n $2 ]] || return 1
+  info=$(herdr pane get "$2" 2>/dev/null) || return 1
+  [[ $(jq -r '.result.pane.tab_id // ""' <<<"$info") == "$1" ]] || return 1
+  jq -r '.result.pane | if .agent then .agent_status else "none" end' <<<"$info"
+}
+
+stale_reason() {
+  local d=$1 st=$2 status info pr_state
+  reason=
+  outdated=
+  status=$(field "$d" status)
+  if is_benched "$url"; then
+    reason="it is benched"
+    return 0
+  fi
+  case $status in
+    posted)
+      reason="the review was posted"
+      return 0
+      ;;
+    skipped)
+      reason="the review was skipped"
+      return 0
+      ;;
+  esac
+  info=$(gh pr view "$url" --json state,headRefOid,reviewRequests,assignees 2>/dev/null) || return 0
+  pr_state=$(jq -r .state <<<"$info")
+  if [[ $pr_state != OPEN ]]; then
+    reason="the pull request is $(tr '[:upper:]' '[:lower:]' <<<"$pr_state")"
+  elif approved_by_me; then
+    reason="$me approved it"
+  elif ! jq -e --arg me "$me" '(.reviewRequests | any(.login == $me or .login == null)) or (.assignees | any(.login == $me))' >/dev/null <<<"$info"; then
+    reason="$me's review is no longer requested"
+  elif [[ $status == failed && $st == none ]]; then
+    reason="the review failed and claude is not running in it"
+  elif [[ $status == ready && $(jq -r .headRefOid <<<"$info") != "$(field "$d" head)" ]]; then
+    outdated=$(jq -r .headRefOid <<<"$info")
+  fi
+  return 0
+}
+
+refresh_close() {
+  local tab=$1 st=$2 why=$3
+  if [[ $st == working ]]; then
+    printf 'kept %s %s: stale because %s, but claude is working in it\n' "$tab" "$url" "$why"
+    return 1
+  fi
+  if herdr tab close "$tab" >/dev/null 2>"$err"; then
+    printf 'closed %s %s: %s\n' "$tab" "$url" "$why"
+    return 0
+  fi
+  printf 'could not close %s %s: %s\n' "$tab" "$url" "$(errtext)"
+  return 1
+}
+
+cmd_refresh() {
+  local d tab pane st otab opane reason outdated status found=false
+  [[ $# -eq 0 ]] || usage
+  command -v herdr >/dev/null || die "herdr is not on PATH"
+  whoami_gh
+  for d in "$prs"/*/*/*/*; do
+    [[ -f $d/status && -s $d/url ]] || continue
+    parse_url "$(<"$d/url")"
+    tab=$(field "$d" tab)
+    pane=$(field "$d" pane)
+    if [[ -f $d/tabs ]]; then
+      while read -r otab opane; do
+        [[ -n $otab && $otab != "$tab" ]] || continue
+        st=$(tab_state "$otab" "$opane") || continue
+        found=true
+        refresh_close "$otab" "$st" "a newer session for this pull request replaced it" || true
+      done <"$d/tabs"
+    fi
+    st=$(tab_state "$tab" "$pane") || continue
+    stale_reason "$d" "$st"
+    if [[ -n $reason ]]; then
+      found=true
+      if refresh_close "$tab" "$st" "$reason"; then
+        status=$(field "$d" status)
+        if [[ $status == reviewing || $status == ready ]]; then
+          put "$d" status skipped
+        fi
+      fi
+    elif [[ -n $outdated ]]; then
+      found=true
+      printf 'outdated %s %s: the review is of %s, the pull request is now at %s\n' "$tab" "$url" "$(field "$d" head | cut -c1-7)" "${outdated:0:7}"
+    fi
+  done
+  if ! $found; then
+    printf 'no stale review tabs\n'
+  fi
+}
+
 cmd_bench() {
   local target status closing=()
   [[ $# -ge 1 ]] || usage
@@ -719,6 +950,7 @@ case $command in
   watch) cmd_watch "$@" ;;
   dispatch) cmd_dispatch "$@" ;;
   list) cmd_list "$@" ;;
+  refresh) cmd_refresh "$@" ;;
   post) cmd_post "$@" ;;
   skip) cmd_skip "$@" ;;
   bench) cmd_bench "$@" ;;
