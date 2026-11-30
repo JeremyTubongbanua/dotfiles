@@ -29,6 +29,8 @@ The `new-workspace` skill lets an agent open a workspace the way the popup does,
 
 The `review-daemon` skill watches GitHub for pull requests that request my review or are assigned to me, from a `review daemon` tab in the current workspace, so closing the workspace stops it. Each new one gets its own tab in the watching session's workspace, named after the project, such as `atsign claude` or `align claude`, where Claude runs `/code-review` and then asks in that tab whether to post the review. It skips pull requests I have already approved. When the watcher starts again, it reopens the Claude session of every review still waiting on me whose session closed. The watching session only orchestrates and summarises what each review tab is doing, and `/review-daemon refresh` closes review tabs that have gone stale. Its state lives in `~/.local/state/review-daemon/`.
 
+The `auto-code-review` skill reviews and fixes the current branch in a loop. Each round opens a `code review <n>` tab in the current workspace where a fresh Claude session runs `/code-review` on the branch and its uncommitted changes. The session that started the loop then fixes every P0, P1, and P2 finding, and the next round reviews the result. It stops after a clean review or 3 rounds, leaves the fixes uncommitted, and keeps its state in `~/.local/state/auto-code-review/`.
+
 Relevant files:
 
 | File | Purpose |
