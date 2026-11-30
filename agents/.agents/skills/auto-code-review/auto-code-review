@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+name=${0##*/}
+script=$(cd "${0%/*}" && pwd)/$name
+state=${AUTO_CODE_REVIEW_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/auto-code-review}
+max_rounds=3
+workspace=${HERDR_WORKSPACE_ID:-}
+
+err=$(mktemp)
+trap 'rm -f "$err"' EXIT
+trap 'exit 143' TERM INT HUP
+
+usage() {
+  cat >&2 <<EOF
+usage: $name open [--run DIR] [--focus TEXT]
+       $name wait <round dir>
+EOF
+  exit 2
+}
+
+die() {
+  printf 'ERROR: %s\n' "$*"
+  exit 2
+}
+
+field() {
+  if [[ -f $1/$2 ]]; then
+    cat "$1/$2"
+  fi
+}
+
+put() {
+  printf '%s\n' "$3" >"$1/$2"
+}
+
+errtext() {
+  tr '\n' ' ' <"$err"
+}
+
+write_prompt() {
+  local run=$1 dir=$2 round=$3 cwd=$4 head=$5 focus r
+  focus=$(field "$run" focus)
+  {
+    printf '/code-review\n\n'
+    printf 'The auto-code-review loop started this session from another tab in this herdr workspace. This is review round %s of at most %s.\n\n' "$round" "$max_rounds"
+    printf 'Review the current branch in %s against trunk, at head commit %s, together with every staged, unstaged, and untracked change in the working tree, because the fixes from earlier rounds are not committed. Review this working tree in place and do not clone the repository.\n' "$cwd" "$head"
+    if [[ -n $focus ]]; then
+      printf '\nThe user asked the review to focus on: %s\n' "$focus"
+    fi
+    if ((round > 1)); then
+      printf '\nEarlier rounds reviewed this change, and their P0 to P2 findings were fixed in the working tree, except the ones declined with a reason:\n\n'
+      for ((r = 1; r < round; r++)); do
+        printf -- '- round %s review: %s\n' "$r" "$run/round-$r/review.md"
+        if [[ -s $run/round-$r/declined.md ]]; then
+          printf -- '- round %s declined: %s\n' "$r" "$run/round-$r/declined.md"
+        fi
+      done
+      printf '\nReview the whole change again rather than only the fixes. Check that the fixes hold and did not break anything. Report a declined finding again only if its reason is wrong, and say why.\n'
+    fi
+    cat <<EOF
+
+This session only reviews. Do not edit, create, or delete any file except the review below, and do not commit, push, comment, rerun CI, or change any other GitHub state. Do not ask the user anything.
+
+When the review is complete, write it as Markdown: the findings ordered by severity, each under a heading of exactly the form \`### P<n>: <title>\` with n from 0 to 3, followed by the changed file and line as \`path:line\`, the scenario that triggers it, and its impact. Then add a short note on what was reviewed, the check status, and any limitations. If there are no actionable findings, say so plainly and use no \`### P\` headings.
+
+Write it to $dir/review.md.tmp first, then rename that file to $dir/review.md. The loop treats review.md appearing as the review being finished, so create it only once the review is final. Then say the review is saved and stop.
+EOF
+  } >"$dir/prompt.md"
+}
+
+cmd_open() {
+  local run= focus= repo cwd n=0 d round dir head session tab_json tab pane label
+  while (($#)); do
+    case $1 in
+      --run | --focus)
+        [[ $# -ge 2 ]] || usage
+        if [[ $1 == --run ]]; then run=$2; else focus=$2; fi
+        shift 2
+        ;;
+      *)
+        usage
+        ;;
+    esac
+  done
+  [[ ${HERDR_ENV:-} == 1 ]] || die "not running inside a herdr pane"
+  command -v herdr >/dev/null || die "herdr is not on PATH"
+  [[ -n $workspace ]] || die "HERDR_WORKSPACE_ID is not set"
+
+  if [[ -z $run ]]; then
+    repo=$(git rev-parse --show-toplevel 2>"$err") || die "not in a git repository: $(errtext)"
+    run=$state/$(basename "$repo")-$(date +%Y%m%d-%H%M%S)
+    mkdir -p "$run"
+    put "$run" cwd "$repo"
+  else
+    [[ -d $run && -s $run/cwd ]] || die "no auto-code-review run at $run"
+  fi
+  run=$(cd "$run" && pwd)
+  if [[ -n $focus ]]; then
+    put "$run" focus "$focus"
+  fi
+  cwd=$(<"$run/cwd")
+  [[ -d $cwd ]] || die "the repository $cwd no longer exists"
+
+  for d in "$run"/round-*; do
+    if [[ -d $d ]]; then
+      n=$((n + 1))
+    fi
+  done
+  round=$((n + 1))
+  ((round <= max_rounds)) || die "all $max_rounds rounds of $run are used"
+  dir=$run/round-$round
+  mkdir "$dir"
+
+  head=$(git -C "$cwd" rev-parse HEAD 2>"$err") || die "could not read HEAD in $cwd: $(errtext)"
+  put "$dir" head "$head"
+  write_prompt "$run" "$dir" "$round" "$cwd" "$head"
+
+  session=$(uuidgen | tr '[:upper:]' '[:lower:]')
+  label="code review $round"
+  tab_json=$(herdr tab create --workspace "$workspace" --cwd "$cwd" --label "$label" --no-focus 2>"$err") || die "herdr could not create a tab in workspace $workspace: $(errtext)"
+  tab=$(jq -r '.result.tab.tab_id' <<<"$tab_json")
+  pane=$(jq -r '.result.root_pane.pane_id' <<<"$tab_json")
+  put "$dir" tab "$tab"
+  put "$dir" pane "$pane"
+  put "$dir" session "$session"
+  put "$dir" dispatched "$(date +%s)"
+  herdr pane run "$pane" "claude --session-id $session \"\$(<'$dir/prompt.md')\"" >/dev/null 2>"$err" || die "herdr could not start claude in pane $pane: $(errtext)"
+
+  printf 'run: %s\n' "$run"
+  printf 'round: %s of %s\n' "$round" "$max_rounds"
+  printf 'tab: %s (%s), pane %s\n' "$label" "$tab" "$pane"
+  printf 'review: %s\n' "$dir/review.md"
+  printf 'wait: %s wait %s\n' "$script" "$dir"
+}
+
+ready() {
+  local dir=$1 findings fix
+  findings=$(sed -nE 's/^#{2,4}[[:space:]]+(P[0-3])[^:.]*[:.][[:space:]]*(.*)$/\1: \2/p' "$dir/review.md")
+  fix=$(grep -c '^P[0-2]:' <<<"$findings" || true)
+  printf 'READY %s\n' "$dir/review.md"
+  if [[ -n $findings ]]; then
+    printf 'findings:\n'
+    sed 's/^/  /' <<<"$findings"
+  else
+    printf 'findings: none\n'
+  fi
+  printf 'to fix (P0 to P2): %s\n' "$fix"
+}
+
+cmd_wait() {
+  local dir tab pane dispatched info agent st reason now
+  [[ $# -eq 1 ]] || usage
+  dir=$1
+  [[ -s $dir/pane && -s $dir/tab ]] || die "no review round at $dir"
+  dir=$(cd "$dir" && pwd)
+  tab=$(<"$dir/tab")
+  pane=$(<"$dir/pane")
+  dispatched=$(<"$dir/dispatched")
+
+  while :; do
+    if [[ -s $dir/review.md ]]; then
+      ready "$dir"
+      return 0
+    fi
+    now=$(date +%s)
+    reason=
+    if ! info=$(herdr pane get "$pane" 2>/dev/null) || [[ $(jq -r '.result.pane.tab_id // ""' <<<"$info") != "$tab" ]]; then
+      if [[ -s $dir/review.md ]]; then
+        ready "$dir"
+        return 0
+      fi
+      printf 'FAILED: tab %s closed before the review was written\n' "$tab"
+      exit 3
+    fi
+    agent=$(jq -r '.result.pane.agent // ""' <<<"$info")
+    st=$(jq -r '.result.pane.agent_status // ""' <<<"$info")
+    if [[ -z $agent ]]; then
+      if [[ -f $dir/started ]] || ((now - dispatched >= 300)); then
+        if [[ -s $dir/review.md ]]; then
+          ready "$dir"
+          return 0
+        fi
+        printf 'FAILED: claude is not running in pane %s of tab %s\n' "$pane" "$tab"
+        exit 3
+      fi
+    else
+      touch "$dir/started"
+      case $st in
+        working)
+          rm -f "$dir/idle_since"
+          ;;
+        blocked)
+          rm -f "$dir/idle_since"
+          reason="the review session in tab $tab is waiting on a permission prompt or question"
+          ;;
+        idle | done)
+          [[ -f $dir/idle_since ]] || put "$dir" idle_since "$now"
+          if ((now - $(<"$dir/idle_since") >= 600)); then
+            reason="the review session in tab $tab has been idle for 10 minutes without writing a review"
+          fi
+          ;;
+      esac
+    fi
+    if [[ -s $dir/review.md ]]; then
+      ready "$dir"
+      return 0
+    fi
+    if [[ -z $reason ]]; then
+      rm -f "$dir/attention"
+    elif [[ $reason != "$(field "$dir" attention)" ]]; then
+      put "$dir" attention "$reason"
+      printf 'ATTENTION: %s\n' "$reason"
+      exit 4
+    fi
+    sleep 5 &
+    wait $!
+  done
+}
+
+[[ $# -ge 1 ]] || usage
+command=$1
+shift
+case $command in
+  open) cmd_open "$@" ;;
+  wait) cmd_wait "$@" ;;
+  *) usage ;;
+esac
