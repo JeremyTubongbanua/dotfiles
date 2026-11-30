@@ -2,7 +2,8 @@
 
 ## Non-Negotiables
 
-- **Git is mine.** Never run `git add`, `git commit`, or `git push` unless I explicitly ask. Never push to branch `trunk` or push to upstream on my behalf. Same goes for PRs and issues, never write those yourself unless I explicitly ask.
+- **Git when I say so.** Only run git or GitHub write actions when I explicitly ask. When I do, handle them yourself: staging, committing, pushing, merging, and editing PR descriptions are all fine.
+- **Keep PR descriptions short.** When opening a PR or rewriting its description, the whole body is a `## Summary (AI generated)` heading followed by bullet points when possible, otherwise by one paragraph at most.
 - **No code documentation**, comments, or docstrings unless I explicitly ask.
 - **No em dashes** in comments, code, documentation, or responses.
 - **When interacting with browser tabs,**
