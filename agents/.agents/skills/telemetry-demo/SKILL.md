@@ -26,7 +26,10 @@ One herdr workspace, labelled `telemetry demo`, with one tab per process:
 | `atserver @<name>` | `tail -F` of that atServer's log inside the EE | none (`docker exec`) | |
 | `collector` | the collector, signed in as the collector Atsign | `telemetry-demo-collector`, in the EE's network namespace | https vip.ve.atsign.zone:2777 |
 | `registrar` | the mock registrar, answering from `.work/demo/config/registrar_atsigns.json` | `telemetry-demo-registrar` | http 127.0.0.1:18090 |
-| `web` | the web service and dashboard | `telemetry-demo-web` | http://localhost:8080 |
+| `web` | the web service and dashboard | `telemetry-demo-web` | http://localhost:8080 (health only once sign-in goes through Keycloak) |
+| `keycloak` | Keycloak in dev mode, importing `tools/deploy/keycloak/realm` afresh on every start | `telemetry-demo-keycloak` | http://localhost:8180, admin console `/admin` |
+| `mailpit` | catches Keycloak's email, such as a Microsoft account's verification | `telemetry-demo-mailpit` | http://localhost:8025 |
+| `oauth2-proxy` | the sign-in proxy in front of `web`; the dashboard's address | `telemetry-demo-oauth2-proxy` | http://localhost:4180 |
 | `app <name>` | one application, on the host | none | |
 | `app management` | the management backend, as the vault Atsign, serving the built management frontend (an app, see [Management](#management)) | none | http://localhost:8090 |
 
@@ -60,7 +63,7 @@ Other demo state is not kept, and that is expected. The atServers' storage lives
    `demo_up.sh` saves the at_server worktree, emails and apps file in `.work/demo/state`, so later runs from the same worktree can leave them out.
 2. **Docker Desktop is running.** `docker info`; otherwise `open -a Docker` and wait for `docker info` to succeed.
 3. **`vip.ve.atsign.zone` resolves to 127.0.0.1 on the host** (`dscacheutil -q host -a name vip.ve.atsign.zone`). Apps on the host reach the EE through it. If it does not, ask the user to add `127.0.0.1 vip.ve.atsign.zone` to `/etc/hosts`; do not edit it yourself.
-4. **The web service settings file exists.** List `packages/monitoring/web_service/` with `ls -a` and look for `.env`. Never read, print, grep, copy or edit `.env` or `.env.*` files, and never name their paths in your own commands; the harness denies it. The `web` container mounts the file read-only and the service reads it. If it is missing, ask the user to copy it from a worktree that has one, for example:
+4. **Sign-in settings.** A worktree with `tools/deploy/keycloak/` signs in through Keycloak: the web service needs no `.env`, and Keycloak takes the Google and Entra clients from `google.env` and `oauth2-proxy.env` in `~/.config/atsign_control_center`, which `demo_up.sh` reads itself; never read or name them in your own commands. Each client needs `http://localhost:8180/realms/control-center/broker/google/endpoint` (or `.../microsoft/endpoint`) as a redirect URI; a `redirect_uri_mismatch` means the user must add it. The demo's Keycloak keeps nothing between starts and approves everyone who signs in. The rest of this step is for older worktrees without `tools/deploy/keycloak/`, where the web service signs in with Google itself. List `packages/monitoring/web_service/` with `ls -a` and look for `.env`. Never read, print, grep, copy or edit `.env` or `.env.*` files, and never name their paths in your own commands; the harness denies it. The `web` container mounts the file read-only and the service reads it. If it is missing, ask the user to copy it from a worktree that has one, for example:
 
    ```bash
    ! cp \
@@ -68,7 +71,7 @@ Other demo state is not kept, and that is expected. The atServers' storage lives
      <this worktree>/packages/monitoring/web_service/.env
    ```
 
-5. **Ports 2700-2799, 8080, 13100 and 18090 are free or held by the demo**, and 8090 too when the apps file runs the management app. `demo_up.sh` checks each component's ports just before starting it. The older `tools/deploy/local/reboot.sh` stack uses the same ports as compose project `telemetry-ee`; tell the user before stopping it, then stop it with `docker compose -p telemetry-ee -f tools/deploy/local/compose.yaml -f tools/deploy/local/ee.compose.yaml down`. That keeps its volumes; never add `--volumes`.
+5. **Ports 2700-2799, 8080, 13100 and 18090 (and 4180, 8180 and 8025 with Keycloak sign-in) are free or held by the demo**, and 8090 too when the apps file runs the management app. `demo_up.sh` checks each component's ports just before starting it. The older `tools/deploy/local/reboot.sh` stack uses the same ports as compose project `telemetry-ee`; tell the user before stopping it, then stop it with `docker compose -p telemetry-ee -f tools/deploy/local/compose.yaml -f tools/deploy/local/ee.compose.yaml down`. That keeps its volumes; never add `--volumes`.
 
 ## Applications
 
@@ -155,7 +158,7 @@ tools/deploy/local/demo_start.sh \
   [--apps <apps file>] [--only <components>] [--restart <components>] [--wipe-loki]
 ```
 
-Components are `loki`, `ee`, `collector`, `registrar`, `web` and `apps`, comma-separated. `--wipe-loki` deletes all Loki history before starting; pass it only when the user explicitly asks (see [Keep the data](#keep-the-data)).
+Components are `loki`, `ee`, `collector`, `registrar`, `web`, `keycloak`, `mailpit`, `oauth2-proxy` (the last three only with Keycloak sign-in) and `apps`, comma-separated. `--wipe-loki` deletes all Loki history before starting; pass it only when the user explicitly asks (see [Keep the data](#keep-the-data)).
 
 `demo_start.sh` never starts a second demo. It looks for herdr workspaces labelled `telemetry demo`:
 
@@ -170,7 +173,7 @@ It then runs `demo_up.sh` in the `setup` tab and prints the workspace and setup 
 4. When the EE restarts, every Atsign except the spare and silent ones is onboarded again with `at_activate`, the keys and EE certificates are copied to `.work/demo`, the silent Atsigns' telemetry is turned off, and the atServers are restarted to sign telemetry with the new keys. New keys mean the collector, the web service, the `atserver @<name>` log tails and the apps restart too, whatever `--only` says. Changing which Atsigns are onboarded, silent or dead also restarts the EE. The dead Atsigns' atServers are stopped at the end, after their heartbeats reached Loki.
 5. Apps with an `enrollment` are enrolled (or found already enrolled for this EE) just before their tab is checked. Apps restart when their apps-file entry or enrollment changed, the EE restarted, or (for apps with `every` above 0) their tab stopped.
 6. Waits for heartbeats (from the app and offline Atsigns) when the EE, collector or Loki restarted, and for application telemetry from restarted apps other than `telemetry: false` ones. Then it stops the dead atServers and waits until they have sent no heartbeat for 5 minutes, so a bootstrap with a dead atServer takes about 5 minutes longer.
-7. Starts the web service last, so `localhost:8080` only comes up once everything reports and shows its settled state (a dead atServer already offline with its alert). When the EE restarts, the web service is taken down first and comes back at this step. Then it prints each image (`Images`), what restarted and what was up to date, and ends with `DEMO READY: http://localhost:8080`.
+7. Starts the web service last, so `localhost:8080` only comes up once everything reports and shows its settled state (a dead atServer already offline with its alert). When the EE restarts, the web service is taken down first and comes back at this step. With Keycloak sign-in it then starts `mailpit`, `keycloak` (and makes `control-center-users` a default group, so everyone who signs in is approved) and `oauth2-proxy`. Then it prints each image (`Images`), what restarted and what was up to date, and ends with `DEMO READY: http://localhost:4180` (`http://localhost:8080` in older worktrees).
 
 The registrar rereads `.work/demo/config/registrar_atsigns.json` on every request, so changing `--email` needs no restart.
 
@@ -198,6 +201,8 @@ When a `telemetry demo` workspace is running (`herdr workspace list`) and you ha
 | `packages/monitoring/web_service/.env` (the user changes it) | `demo_start.sh --only web --restart web` | `web` |
 | `packages/monitoring/at_telemetry_service/` other than `example/` | `demo_start.sh --only collector` | `collector` |
 | `tools/deploy/local/mock_registrar.dart` | `demo_start.sh --only registrar` | `registrar` |
+| `tools/deploy/keycloak/` (realm or theme) | `demo_start.sh --only keycloak` | `keycloak`, which starts empty, so everyone signs in again |
+| `tools/deploy/local/keycloak/oauth2-proxy.*` | `demo_start.sh --only oauth2-proxy` | `oauth2-proxy` |
 | An app's code, such as `at_telemetry_service/example/` or `packages/management/backend/` | `demo_start.sh --only apps --restart apps` | every `app` tab |
 | `packages/management/frontend/` | `demo_start.sh --only apps --restart apps` | every `app` tab; the management one rebuilds the frontend |
 | The at_server worktree the demo builds from | `demo_start.sh` | EE, then collector, log tails and apps (new keys); Loki is kept |
@@ -228,7 +233,7 @@ curl -s -G http://127.0.0.1:13100/loki/api/v1/query_range \
   --data-urlencode 'limit=20'
 ```
 
-Swap the selector for `{tenant_id="atsign", service_name!="at_secondary_server"} | at_telemetry_producer_id="@alice"` to see application telemetry. Then the user opens `http://localhost:8080` and signs in with the Google account given as `--email`. Restarting `web` drops its sessions, so the user signs in again.
+Swap the selector for `{tenant_id="atsign", service_name!="at_secondary_server"} | at_telemetry_producer_id="@alice"` to see application telemetry. Then the user opens `http://localhost:4180` (`http://localhost:8080` in older worktrees) and signs in with the account given as `--email`; with Keycloak, `curl -s http://127.0.0.1:4180/ping` prints `OK`. Restarting `web` drops its sessions, so the user signs in again.
 
 ## Tear down
 
@@ -238,7 +243,8 @@ Drop the Loki history only when the user explicitly asks for it: `docker volume 
 
 ## Troubleshooting
 
-- **`web` exits with `Missing settings: GOOGLE_OAUTH_CLIENT_ID, ...`:** the mounted settings file lacks them; ask the user to fix it. Do not open it.
+- **`web` exits with `Missing settings: CONTROL_CENTER_PROXY_SECRET`:** the sign-in settings were never generated; run `demo_start.sh`. In older worktrees, `Missing settings: GOOGLE_OAUTH_CLIENT_ID, ...` means the mounted settings file lacks them; ask the user to fix it. Do not open it.
+- **A 403 from oauth2-proxy after signing in:** the account isn't in `control-center-users`. The setup prints `Everyone who signs in joins control-center-users` each time Keycloak starts; if it didn't, `demo_start.sh --only keycloak --restart keycloak`.
 - **Google sign-in works but the dashboard shows no Atsigns:** the email the user signed in with is not in `.work/demo/config/registrar_atsigns.json`; the `registrar` tab logs each lookup.
 - **No heartbeats:** read the `atserver @<name>` tab. An atServer without the telemetry code ignores `AT_TELEMETRY_ENDPOINT`; atServers older than 3.17.0+gha6797 reject `--telemetry_endpoint`. The `collector` tab logs rejected producers.
 - **Docker hangs after the disk filled up:** `docker` commands and the engine socket stop answering. Ask the user to free space and restart Docker Desktop; containers do not survive it, so run `demo_start.sh` afterwards. Volumes do survive. Free space with `docker image prune` or `docker builder prune`, never with anything that removes volumes.
