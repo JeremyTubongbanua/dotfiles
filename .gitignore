@@ -5,3 +5,5 @@
 *.pem
 *.key
 id_*
+scripts/.scripts/homelab
+scripts/.scripts/telemetry-dev
