@@ -98,7 +98,6 @@
       "mcp__playwright__browser_close",
       "Bash(sudo*)",
       "Bash(/usr/bin/sudo*)",
-      "Bash(git push*)",
       "Bash(gh repo delete*)",
       "Bash(dart pub publish)",
       "Bash(npm publish*)",
