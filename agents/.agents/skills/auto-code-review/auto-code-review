@@ -15,6 +15,7 @@ usage() {
   cat >&2 <<EOF
 usage: $name open [--run DIR] [--focus TEXT]
        $name wait <round dir>
+       $name close <run dir>
 EOF
   exit 2
 }
@@ -218,11 +219,35 @@ cmd_wait() {
   done
 }
 
+cmd_close() {
+  local run d tab label info
+  [[ $# -eq 1 ]] || usage
+  run=$1
+  [[ -d $run && -s $run/cwd ]] || die "no auto-code-review run at $run"
+  command -v herdr >/dev/null || die "herdr is not on PATH"
+  run=$(cd "$run" && pwd)
+  for d in "$run"/round-*; do
+    [[ -s $d/tab ]] || continue
+    tab=$(<"$d/tab")
+    label="code review ${d##*/round-}"
+    if ! info=$(herdr tab get "$tab" 2>/dev/null) || [[ $(jq -r '.result.tab.label // ""' <<<"$info") != "$label" ]]; then
+      printf 'gone: %s (%s)\n' "$label" "$tab"
+      continue
+    fi
+    if herdr tab close "$tab" >/dev/null 2>"$err"; then
+      printf 'closed: %s (%s)\n' "$label" "$tab"
+    else
+      printf 'could not close %s (%s): %s\n' "$label" "$tab" "$(errtext)"
+    fi
+  done
+}
+
 [[ $# -ge 1 ]] || usage
 command=$1
 shift
 case $command in
   open) cmd_open "$@" ;;
   wait) cmd_wait "$@" ;;
+  close) cmd_close "$@" ;;
   *) usage ;;
 esac

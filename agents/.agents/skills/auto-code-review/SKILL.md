@@ -11,7 +11,7 @@ This session is the fixer. Each round, a fresh Claude session in its own herdr t
 - A round is one review followed by one pass of fixes. There are at most 3 rounds, and the script refuses a 4th.
 - P0, P1, and P2 findings get fixed. P3 findings are left alone and listed at the end.
 - Each review covers the branch against trunk plus every staged, unstaged, and untracked change, because the fixes stay uncommitted.
-- Review tabs are named `code review <n>` and open in this session's herdr workspace without taking focus. Leave them open when done; the user closes them.
+- Review tabs are named `code review <n>` and open in this session's herdr workspace without taking focus. They are ephemeral sessions with a blank-slate context, so the loop closes every one of them when it ends, however it ends.
 - State lives in `~/.local/state/auto-code-review/<repo>-<timestamp>/`, with a `round-<n>/` folder per round holding the prompt, the review, any declined findings, and the tab and pane.
 
 ## Start
@@ -40,7 +40,7 @@ This session is the fixer. Each round, a fresh Claude session in its own herdr t
 |---|---|---|
 | 0 | `READY <file>`, the findings, and how many are P0 to P2 | Read the review in full, then follow Fix. |
 | 4 | `ATTENTION: <reason>` | Tell the user which tab needs them and why, then start the waiter again in the background. It does not report the same reason twice in a row. |
-| 3 | `FAILED: <reason>` | Report it and stop the loop. Offer to start over with `/auto-code-review`. |
+| 3 | `FAILED: <reason>` | Close the run's review tabs as in Report, report the failure, and stop the loop. Offer to start over with `/auto-code-review`. |
 
 ## Fix
 
@@ -69,6 +69,14 @@ Then run the relevant read-only verifications, such as tests, analyzers, type ch
   The next reviewer gets the earlier reviews and declined findings, and reviews the whole change again.
 
 ## Report
+
+First close every review tab of the run. The reviews stay in the run folder, so nothing is lost:
+
+```sh
+~/.agents/skills/auto-code-review/auto-code-review close <run>
+```
+
+It prints `closed`, `gone` (the user already closed it), or `could not close` with the reason for each round's tab. It only closes a tab still labelled `code review <n>`, so it never closes a tab that reused the id. If one could not be closed, say which.
 
 For each round, give its tab, then one line per finding with its priority, its title, and what happened to it: fixed, with `path:line`, or declined, with the reason. Then give:
 
